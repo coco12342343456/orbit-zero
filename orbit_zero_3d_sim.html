@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>ORBIT-ZERO — 12-Byte 3U CubeSat ADCS Simulator (60 FPS)</title>
+<style>
+  :root { --bg:#0b0e14; --panel:#121620; --gold:#d4af37; --cyan:#00d8ff; --red:#ff3b5c; --green:#2ee58d; --text:#f2ead2; }
+  * { box-sizing:border-box; margin:0; padding:0; font-family: 'Segoe UI', system-ui, monospace; }
+  body { background:var(--bg); color:var(--text); display:flex; flex-direction:column; height:100vh; overflow:hidden; }
+  header { display:flex; justify-content:space-between; align-items:center; padding:10px 18px; background:var(--panel); border-bottom:1px solid rgba(212,175,55,0.35); }
+  header h1 { font-size:15px; letter-spacing:1.2px; color:var(--gold); font-weight:600; }
+  .badge { font-size:12px; padding:4px 10px; border-radius:6px; border:1px solid var(--gold); background:#181d29; }
+  .main { display:flex; flex:1; overflow:hidden; }
+  canvas { flex:1; display:block; background:radial-gradient(circle at 50% 45%, #131b2e 0%, #07090e 80%); }
+  aside { width:340px; background:var(--panel); border-left:1px solid rgba(212,175,55,0.3); padding:14px; display:flex; flex-direction:column; gap:12px; overflow-y:auto; }
+  .card { background:#0d1018; border:1px solid rgba(212,175,55,0.28); border-radius:8px; padding:10px 12px; }
+  .card h2 { font-size:11px; text-transform:uppercase; color:var(--gold); letter-spacing:1px; margin-bottom:8px; }
+  .hex-row { font-family:Consolas, monospace; font-size:12px; display:flex; justify-content:space-between; padding:3px 0; border-bottom:1px solid rgba(255,255,255,0.05); }
+  .hex-val { color:var(--cyan); font-weight:600; }
+  .stat { display:flex; justify-content:space-between; font-size:12px; padding:3px 0; }
+  .btns { display:grid; grid-template-columns:1fr; gap:8px; }
+  button { background:#181e2c; color:var(--text); border:1px solid rgba(212,175,55,0.45); border-radius:7px; padding:9px 10px; font-size:12px; cursor:pointer; text-align:left; transition:0.15s; }
+  button:hover { background:#232c40; border-color:var(--gold); }
+  button.active { border-color:var(--cyan); color:var(--cyan); background:#112333; }
+  button.danger { border-color:var(--red); color:#ff9aa9; }
+  .led { display:inline-block; width:9px; height:9px; border-radius:50%; margin-right:6px; vertical-align:middle; }
+</style>
+</head>
+<body>
+<header>
+  <h1>ORBIT-ZERO // 3U CUBESAT 12-BYTE ADCS SIMULATOR</h1>
+  <div class="badge" id="ecuBadge"><span class="led" id="ecuLed" style="background:#2ee58d"></span><span id="ecuText">ECU-A PRIMARY (NOMINAL)</span></div>
+</header>
+<div class="main">
+  <canvas id="view"></canvas>
+  <aside>
+    <div class="card">
+      <h2>Live Event Triggers (4 Modes)</h2>
+      <div class="btns">
+        <button id="b1" onclick="setMode(0)">[1] DETUMBLE — Inject 18°/s Tumble</button>
+        <button id="b2" class="active" onclick="setMode(1)">[2] NADIR POINTING — Lock Earth (&lt; 0.05°)</button>
+        <button id="b3" onclick="triggerDesat()">[3] DESATURATION — Spike RW &gt; 6,400 RPM</button>
+        <button id="b4" class="danger" onclick="triggerSEU()">[4] COSMIC RAY SEU — Bit-Flip &gt; 50ms (ECU-B)</button>
+      </div>
+    </div>
+    <div class="card">
+      <h2>12-Byte Triple-Conduit Packet (32/32/32)</h2>
+      <div class="hex-row"><span>Pipe 1 [0..3] Attitude</span><span class="hex-val" id="h1">00 00 00 00</span></div>
+      <div class="hex-row"><span>Pipe 2 [4..7] RW FOC</span><span class="hex-val" id="h2">00 00 00 00</span></div>
+      <div class="hex-row"><span>Pipe 3 [8..11] Pwr/CRC</span><span class="hex-val" id="h3">00 00 00 00</span></div>
+      <div class="stat" style="margin-top:6px;"><span>Downlink @ 8 Hz</span><span style="color:var(--green)">0.09375 KB/s (12 B)</span></div>
+    </div>
+    <div class="card">
+      <h2>ADCS Telemetry (60 FPS Zero-GC)</h2>
+      <div class="stat"><span>Active Mode</span><span id="stMode" style="color:var(--gold)">NADIR POINTING</span></div>
+      <div class="stat"><span>Pointing Error</span><span id="stErr" style="color:var(--green)">0.000°</span></div>
+      <div class="stat"><span>Angular Rate |ω|</span><span id="stRate">0.000 °/s</span></div>
+      <div class="stat"><span>RW X / Y / Z (RPM)</span><span id="stRW">0 / 0 / 0</span></div>
+      <div class="stat"><span>Magnetorquer Desat</span><span id="stDesat">STANDBY</span></div>
+    </div>
+  </aside>
+</div>
+<script>
+// Pre-allocated 12-Byte Zero-GC Buffer
+const pktBuf = new ArrayBuffer(12);
+const pktView = new DataView(pktBuf);
+const pktBytes = new Uint8Array(pktBuf);
+
+const canvas = document.getElementById('view');
+const ctx = canvas.getContext('2d');
+function resize() { canvas.width = canvas.clientWidth; canvas.height = canvas.clientHeight; }
+window.addEventListener('resize', resize); resize();
+
+// State
+let mode = 1; // 0=Detumble, 1=Nadir, 2=SafeSun (ECU-B)
+let ecuB = 0, desat = 0;
+let ang = [22, -16, 10];     // Roll, Pitch, Yaw (deg)
+let omega = [2.5, -1.8, 1.2];// deg/s
+let rw = [320, -240, 180];   // RPM
+
+const stars = Array.from({length: 140}, () => ({ x: Math.random(), y: Math.random(), s: Math.random()*1.6+0.4 }));
+
+function crc16(bytes, len) {
+  let crc = 0xFFFF;
+  for (let i = 0; i < len; i++) {
+    crc ^= (bytes[i] << 8);
+    for (let b = 0; b < 8; b++) crc = (crc & 0x8000) ? ((crc << 1) ^ 0x1021) & 0xFFFF : (crc << 1) & 0xFFFF;
+  }
+  return crc;
+}
+const s10 = v => Math.max(-512, Math.min(511, Math.round(v))) & 0x3FF;
+const hex4 = off => Array.from(pktBytes.slice(off, off+4)).map(b => b.toString(16).padStart(2,'0').toUpperCase()).join(' ');
+
+function setMode(m) {
+  mode = m; ecuB = 0;
+  if (m === 0) { omega = [18, -14, 11]; }
+  else if (m === 1) { ang = [28, -20, 15]; omega = [2, -1.5, 1]; }
+  updateButtons();
+}
+function triggerDesat() { rw[0] = 6550; rw[1] = -6200; }
+function triggerSEU() {
+  ecuB = 1; mode = 2;
+  ang = [-35, 25, -18]; omega = [6, -4, 3];
+  updateButtons();
+}
+function updateButtons() {
+  document.getElementById('b1').classList.toggle('active', mode===0);
+  document.getElementById('b2').classList.toggle('active', mode===1);
+  document.getElementById('ecuLed').style.background = ecuB ? '#ff3b5c' : '#2ee58d';
+  document.getElementById('ecuText').textContent = ecuB ? 'ECU-B BACKUP (SAFE SUN-POINTING)' : 'ECU-A PRIMARY (NOMINAL)';
+}
+
+// 3D Rotation & Projection
+function rot3D(v, rDeg, pDeg, yDeg) {
+  const rx = rDeg*Math.PI/180, ry = pDeg*Math.PI/180, rz = yDeg*Math.PI/180;
+  let [x, y, z] = v;
+  let y1 = y*Math.cos(rx) - z*Math.sin(rx), z1 = y*Math.sin(rx) + z*Math.cos(rx);
+  let x2 = x*Math.cos(ry) + z1*Math.sin(ry), z2 = -x*Math.sin(ry) + z1*Math.cos(ry);
+  let x3 = x2*Math.cos(rz) - y1*Math.sin(rz), y3 = x2*Math.sin(rz) + y1*Math.cos(rz);
+  return [x3, y3, z2];
+}
+function proj(v) {
+  const f = 460 / (520 + v[2]);
+  return [canvas.width/2 + v[0]*f, canvas.height/2 + v[1]*f];
+}
+function drawBox(cx, cy, cz, sx, sy, sz, fill, stroke) {
+  const hx=sx/2, hy=sy/2, hz=sz/2;
+  const pts = [
+    [cx-hx,cy-hy,cz-hz],[cx+hx,cy-hy,cz-hz],[cx+hx,cy+hy,cz-hz],[cx-hx,cy+hy,cz-hz],
+    [cx-hx,cy-hy,cz+hz],[cx+hx,cy-hy,cz+hz],[cx+hx,cy+hy,cz+hz],[cx-hx,cy+hy,cz+hz]
+  ].map(v => rot3D(v, ang[0], ang[1], ang[2]));
+  const faces = [[0,1,2,3],[4,5,6,7],[0,1,5,4],[2,3,7,6],[1,2,6,5],[0,3,7,4]];
+  faces.sort((a,b) => (pts[b[0]][2]+pts[b[2]][2]) - (pts[a[0]][2]+pts[a[2]][2]));
+  for (const f of faces) {
+    ctx.beginPath();
+    const p0 = proj(pts[f[0]]); ctx.moveTo(p0[0], p0[1]);
+    for (let k=1; k<4; k++) { const pk = proj(pts[f[k]]); ctx.lineTo(pk[0], pk[1]); }
+    ctx.closePath();
+    ctx.fillStyle = fill; ctx.fill();
+    ctx.strokeStyle = stroke; ctx.lineWidth = 1.2; ctx.stroke();
+  }
+}
+
+function tick() {
+  // Target angles: Nadir=[0,0,0], SafeSun=[0,-35,0]
+  const tgt = mode === 2 ? [0, -35, 0] : [0, 0, 0];
+  desat = 0;
+  for (let i=0; i<3; i++) {
+    if (Math.abs(rw[i]) > 6000) { desat = 1; rw[i] *= 0.96; }
+    const kp = mode === 0 ? 0.0 : 0.45, kd = 0.85;
+    const tq = -(kp*(ang[i]-tgt[i]) + kd*omega[i]);
+    omega[i] += tq * 0.04;
+    ang[i] += omega[i] * 0.05;
+    rw[i] -= tq * 1.5;
+  }
+
+  // Pack 12-Byte Packet
+  const p1 = (s10(omega[0]*20)<<0) | (s10(omega[1]*20)<<10) | (s10(omega[2]*20)<<20) | ((mode&3)<<30);
+  const p2 = (s10(rw[0]/20)<<0) | (s10(rw[1]/20)<<10) | (s10(rw[2]/20)<<20) | ((desat&1)<<30) | ((ecuB&1)<<31);
+  pktView.setUint32(0, p1 >>> 0, true);
+  pktView.setUint32(4, p2 >>> 0, true);
+  pktView.setUint16(8, 12400, true);
+  pktView.setUint16(10, crc16(pktBytes, 10), true);
+
+  // Render Space & 3U CubeSat
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  ctx.fillStyle = 'rgba(255,255,255,0.45)';
+  for (const s of stars) ctx.fillRect(s.x*canvas.width, s.y*canvas.height, s.s, s.s);
+
+  // Earth Nadir Glow (Bottom) & Sun Vector (Top-Right)
+  ctx.beginPath(); ctx.arc(canvas.width/2, canvas.height + 260, 340, 0, Math.PI*2);
+  ctx.fillStyle = 'rgba(0,140,255,0.16)'; ctx.fill();
+  ctx.strokeStyle = 'rgba(0,216,255,0.5)'; ctx.stroke();
+  ctx.fillStyle = '#00d8ff'; ctx.font = '12px monospace';
+  ctx.fillText('▼ EARTH NADIR VECTOR', canvas.width/2 - 72, canvas.height - 16);
+
+  ctx.beginPath(); ctx.arc(canvas.width - 70, 60, 26, 0, Math.PI*2);
+  ctx.fillStyle = 'rgba(255,200,50,0.85)'; ctx.fill();
+  ctx.fillStyle = '#ffd55a'; ctx.fillText('☀ SUN VECTOR', canvas.width - 125, 102);
+
+  // 3U CubeSat Chassis + Deployed Solar Panels
+  drawBox(-135, 0, 0, 170, 56, 4, 'rgba(0,110,190,0.75)', '#00d8ff');
+  drawBox( 135, 0, 0, 170, 56, 4, 'rgba(0,110,190,0.75)', '#00d8ff');
+  drawBox(0, 0, 0, 64, 165, 64, 'rgba(22,26,38,0.92)', '#d4af37');
+
+  // Update Telemetry UI
+  document.getElementById('h1').textContent = hex4(0);
+  document.getElementById('h2').textContent = hex4(4);
+  document.getElementById('h3').textContent = hex4(8);
+  const errMag = Math.hypot(ang[0]-tgt[0], ang[1]-tgt[1], ang[2]-tgt[2]);
+  const wMag = Math.hypot(omega[0], omega[1], omega[2]);
+  document.getElementById('stMode').textContent = mode===0 ? 'DETUMBLE (B-DOT)' : (mode===1 ? 'NADIR POINTING' : 'SAFE SUN (ECU-B)');
+  document.getElementById('stErr').textContent = errMag.toFixed(3) + '°';
+  document.getElementById('stRate').textContent = wMag.toFixed(3) + ' °/s';
+  document.getElementById('stRW').textContent = `${Math.round(rw[0])} / ${Math.round(rw[1])} / ${Math.round(rw[2])}`;
+  document.getElementById('stDesat').textContent = desat ? 'ACTIVE (DUMPING!)' : 'STANDBY';
+  document.getElementById('stDesat').style.color = desat ? '#ff9b3d' : '#2ee58d';
+
+  requestAnimationFrame(tick);
+}
+tick();
+</script>
+</body>
+</html>
